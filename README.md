@@ -43,6 +43,17 @@ unnamed faces, goes in. Two flags change that:
 - `--all` — ignore the rule entirely and take every asset with any unnamed
   person (the behaviour of older versions).
 
+#### Owner filter
+
+By default only assets **owned by the API key's own account** are considered
+(`GET /api/users/me` is the owner id; the timeline bucket response carries the
+`ownerId` column, so the check costs no extra requests). Assets of other users
+reach your people list through shared people, partner sharing and shared albums,
+but in Immich asset metadata — tags, description, date, archive, rating — is
+**owner-only**, so a foreign photo cannot be tagged or archived from your
+account. `--all-owners` lifts the filter and considers every asset the key can
+read. The run prints how many foreign assets it skipped.
+
 Required API key permissions:
 
 | Permission           | Why                                    |
@@ -74,7 +85,10 @@ python3 album_unnamed_people.py --prune --yes
 # 4. Stricter: at least 10 unnamed people, or no named person at all
 python3 album_unnamed_people.py --min-unnamed 10 --prune --yes
 
-# 5. Only non-hidden people, videos included
+# 5. Also consider photos owned by other users (partner / shared albums)
+python3 album_unnamed_people.py --all-owners --prune --yes
+
+# 6. Only non-hidden people, videos included
 python3 album_unnamed_people.py --only-visible --include-videos
 ```
 
@@ -88,6 +102,7 @@ Flags and environment variables:
 | `--min-unnamed N`   | —                | keep assets with at least N unnamed people (default `6`; `0` disables this branch) |
 | `--require-named`   | —                | drop the "no named person" branch                          |
 | `--all`             | —                | ignore the rule: every asset with any unnamed person       |
+| `--all-owners`      | —                | also consider assets owned by other users (default: own assets only) |
 | `--prune`           | —                | remove album assets that no longer match the rule          |
 | `--only-visible`    | —                | skip people hidden in the People page (junk clusters)     |
 | `--include-videos`  | —                | also add videos, not only photos                          |
@@ -105,23 +120,27 @@ Flags and environment variables:
 Immich API : https://photos.example.com/api
 People visible to this key: 617  |  unnamed: 477 (hidden: 476)  |  used: 477
   scanned 617/617 people
+Owner filter: only assets owned by Виталик (395840dc); 369 asset(s) owned by other users skipped -- add --all-owners to include them
 Rule: unnamed >= 6 OR no named person on the photo
-Assets with an unnamed person: 1667  ->  selected: 840
-  kept by rule: 111 with 6+ unnamed, 733 with no named person
+Assets with an unnamed person: 1296  ->  selected: 606
+  kept by rule: 94 with 6+ unnamed, 512 with no named person
   4 video(s) skipped -- add --include-videos to include them
 Biggest unnamed clusters in the selection (top 15):
-      45 assets  aac15f59 (hidden)
-      39 assets  efe72b6d (hidden)
+      34 assets  46fb51f4 (hidden)
+      30 assets  aac15f59 (hidden)
 Album: 'unknown people' (3c312a8e-15fc-4443-ad2f-0f61d24e36cc)
 Album now holds 0 asset(s); 0 of them no longer match
-To add: 840, to remove: 0
-Done: 840 added, 0 already there, 0 rejected, 0 removed. Album 'unknown people' now holds 840 asset(s).
+To add: 606, to remove: 0
+Done: 606 added, 0 already there, 0 rejected, 0 removed. Album 'unknown people' now holds 606 asset(s).
 ```
 
 #### Notes and caveats
 
 - **Idempotent.** Re-running only adds what is missing; assets already in the
   album come back as `duplicate` and are counted separately, not as errors.
+- **Own assets only, by default.** A foreign asset can be added to your album
+  (Immich v3.4.0+ allows it) but you cannot tag, date, archive or edit it —
+  asset metadata is owner-only. Hence the filter; `--all-owners` overrides it.
 - **`--prune` keeps the album honest.** Naming a person (or hiding a cluster)
   changes what the rule selects, but Immich does not remove anything by itself.
   `--prune` deletes the stale album entries (`DELETE /api/albums/{id}/assets`);

@@ -18,6 +18,9 @@ So a photo of a named friend with one stray unnamed face in the background is
 Generic by design:
   * no hardcoded instance URL or API key -- read from CLI flags or env vars
   * zero third-party dependencies (Python 3.8+ standard library only)
+  * only assets owned by the key's own account by default: foreign assets can be
+    viewed but their metadata and tags are owner-only in Immich, so they are
+    useless for the review-and-name workflow (`--all-owners` lifts this)
   * dry-run, and nothing is written until the album sync is confirmed
   * idempotent: re-running only adds what is missing and (with --prune) removes
     what no longer matches the rule
@@ -150,13 +153,14 @@ def fetch_people(url: str, key: str) -> list[dict]:
     return people
 
 
-def person_asset_ids(url: str, key: str, person_id: str) -> list[tuple[str, bool]]:
-    """(asset_id, is_image) for every asset the person appears on.
+def person_asset_ids(url: str, key: str, person_id: str) -> list[tuple[str, bool, str | None]]:
+    """(asset_id, is_image, owner_id) for every asset the person appears on.
 
     Uses timeline buckets rather than /search/metadata: search totals are
-    unreliable for person-only filters, buckets are exact.
+    unreliable for person-only filters, buckets are exact. The bucket response is
+    columnar and carries an `ownerId` column, so ownership comes for free.
     """
-    found: list[tuple[str, bool]] = []
+    found: list[tuple[str, bool, str | None]] = []
     buckets = api("GET", f"{url}/timeline/buckets?size=MONTH&personId={person_id}", key)
     if not isinstance(buckets, list):
         return found
@@ -172,10 +176,20 @@ def person_asset_ids(url: str, key: str, person_id: str) -> list[tuple[str, bool
             continue
         ids = page.get("id") or []
         is_image = page.get("isImage") or []
+        owners = page.get("ownerId") or []
         for index, asset_id in enumerate(ids):
             image = is_image[index] if index < len(is_image) else True
-            found.append((asset_id, bool(image)))
+            owner = owners[index] if index < len(owners) else None
+            found.append((asset_id, bool(image), owner))
     return found
+
+
+def fetch_me(url: str, key: str) -> dict:
+    """The account behind the API key -- used for the owner filter."""
+    me = api("GET", f"{url}/users/me", key)
+    if not isinstance(me, dict) or not me.get("id"):
+        raise SystemExit(f"error: could not read /users/me: {me!r:.200}")
+    return me
 
 
 def find_or_create_album(url: str, key: str, name: str, create: bool) -> dict | None:
@@ -245,7 +259,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "  python3 album_unnamed_people.py --dry-run\n"
             "  python3 album_unnamed_people.py --prune --yes\n"
             "  python3 album_unnamed_people.py --min-unnamed 3 --only-visible --prune\n"
-            "  python3 album_unnamed_people.py --all --include-videos\n"
+            "  python3 album_unnamed_people.py --all-owners --all --include-videos\n"
         ),
     )
     parser.add_argument("--url", default=None, help="Immich base URL (default: $IMMICH_URL)")
@@ -275,6 +289,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--all",
         action="store_true",
         help="ignore the rule: keep every asset that has any unnamed person",
+    )
+    parser.add_argument(
+        "--all-owners",
+        action="store_true",
+        help=(
+            "consider assets owned by every user, not only the API key's own account "
+            "(by default foreign assets are skipped: their metadata and tags are not editable)"
+        ),
     )
     parser.add_argument(
         "--prune",
@@ -354,6 +376,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.quiet:
         print(f"Immich API : {url}")
 
+    me = None if args.all_owners else fetch_me(url, key)
+
     people = fetch_people(url, key)
     unnamed = [p for p in people if not (p.get("name") or "").strip()]
     hidden = [p for p in unnamed if p.get("isHidden")]
@@ -378,6 +402,7 @@ def main(argv: list[str] | None = None) -> int:
     people_by_id = {p["id"]: p for p in people if p.get("id")}
     asset_persons: dict[str, set[str]] = {}
     asset_is_image: dict[str, bool] = {}
+    asset_owner: dict[str, str] = {}
     errors: list[str] = []
     done = 0
 
@@ -385,13 +410,15 @@ def main(argv: list[str] | None = None) -> int:
         nonlocal done
         person_id = person["id"]
         try:
-            pairs = person_asset_ids(url, key, person_id)
+            triples = person_asset_ids(url, key, person_id)
         except SystemExit as exc:  # raised by api() on HTTP failure
             errors.append(f"{person_id}: {exc}")
-            pairs = []
-        for asset_id, is_image in pairs:
+            triples = []
+        for asset_id, is_image, owner in triples:
             asset_persons.setdefault(asset_id, set()).add(person_id)
             asset_is_image[asset_id] = asset_is_image.get(asset_id, False) or is_image
+            if owner:
+                asset_owner.setdefault(asset_id, owner)
         done += 1
         if not args.quiet and (done % 100 == 0 or done == len(people)):
             log(False, f"  scanned {done}/{len(people)} people")
@@ -413,6 +440,25 @@ def main(argv: list[str] | None = None) -> int:
 
     # -------------------------------------------------------------- classify
     candidates = {a for a, persons in asset_persons.items() if persons & unnamed_ids}
+
+    if me:
+        unknown_owner = sum(1 for a in candidates if a not in asset_owner)
+        mine = {a for a in candidates if asset_owner.get(a) == me["id"]}
+        foreign = len(candidates) - len(mine)
+        candidates = mine
+        who = (me.get("name") or me.get("email") or me["id"]).strip()
+        print(
+            f"Owner filter: only assets owned by {who} ({me['id'][:8]}); "
+            f"{foreign} asset(s) owned by other users skipped -- add --all-owners to include them"
+        )
+        if unknown_owner:
+            print(
+                f"  warning: {unknown_owner} asset(s) came back without an ownerId and were "
+                "treated as foreign"
+            )
+    else:
+        print("Owner filter: off (--all-owners) -- assets of every user are considered")
+
     selected: set[str] = set()
     many_unnamed = no_named = 0
     for asset_id in candidates:
