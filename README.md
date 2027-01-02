@@ -54,6 +54,14 @@ but in Immich asset metadata — tags, description, date, archive, rating — is
 account. `--all-owners` lifts the filter and considers every asset the key can
 read. The run prints how many foreign assets it skipped.
 
+#### Archived photos
+
+Assets with `visibility == "archive"` are skipped by default: archiving is how you
+say "keep it, but out of the way", and a review queue for naming people should
+not drag them back into sight. `--include-archived` includes them. The flag comes
+free from the `visibility` column of the timeline bucket response (values:
+`timeline`, `archive`, `hidden`, `locked`), so no extra requests.
+
 #### Keeping a cluster out
 
 Some unnamed clusters are junk you never want in the album — a statue, a poster,
@@ -122,6 +130,7 @@ Flags and environment variables:
 | `--all-owners`      | —                | also consider assets owned by other users (default: own assets only) |
 | `--exclude-person ID` | —              | ignore this person id in the rule; repeatable, comma-separated list ok |
 | `--exclude-file PATH` | —              | file of person ids to ignore, one per line (`#` comments)   |
+| `--include-archived` | —                | also consider archived assets (default: skipped)            |
 | `--prune`           | —                | remove album assets that no longer match the rule          |
 | `--only-visible`    | —                | skip people hidden in the People page (junk clusters)     |
 | `--include-videos`  | —                | also add videos, not only photos                          |
@@ -140,9 +149,10 @@ Immich API : https://photos.example.com/api
 People visible to this key: 617  |  unnamed: 477 (hidden: 476)  |  used: 477
   scanned 617/617 people
 Owner filter: only assets owned by Виталик (395840dc); 369 asset(s) owned by other users skipped -- add --all-owners to include them
+Archived: 17 asset(s) skipped -- archived photos stay out of the album; add --include-archived to include them
 Rule: unnamed >= 6 OR no named person on the photo
-Assets with an unnamed person: 1296  ->  selected: 606
-  kept by rule: 94 with 6+ unnamed, 512 with no named person
+Assets with an unnamed person: 1234  ->  selected: 558
+  kept by rule: 93 with 6+ unnamed, 465 with no named person
   4 video(s) skipped -- add --include-videos to include them
 Biggest unnamed clusters in the selection (top 15):
       34 assets  46fb51f4 (hidden)
@@ -155,6 +165,10 @@ Done: 606 added, 0 already there, 0 rejected, 0 removed. Album 'unknown people' 
 
 #### Notes and caveats
 
+- **Archived and trashed assets never enter.** Archived (`visibility ==
+  "archive"`) are filtered by default, trashed assets never come back from the
+  timeline buckets at all. `--prune` removes archived entries that were added
+  before you archived them.
 - **Manual removals do not stick by themselves.** The script has no memory of
   what you deleted by hand: the next run adds every matching asset that is not in
   the album, so photos you removed one by one come back. To keep a whole cluster

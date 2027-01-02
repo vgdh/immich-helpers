@@ -153,14 +153,16 @@ def fetch_people(url: str, key: str) -> list[dict]:
     return people
 
 
-def person_asset_ids(url: str, key: str, person_id: str) -> list[tuple[str, bool, str | None]]:
-    """(asset_id, is_image, owner_id) for every asset the person appears on.
+def person_asset_ids(url: str, key: str, person_id: str) -> list[tuple[str, bool, str | None, str | None]]:
+    """(asset_id, is_image, owner_id, visibility) for every asset the person appears on.
 
     Uses timeline buckets rather than /search/metadata: search totals are
     unreliable for person-only filters, buckets are exact. The bucket response is
-    columnar and carries an `ownerId` column, so ownership comes for free.
+    columnar and carries `ownerId` and `visibility` columns (visibility is
+    "timeline", "archive", "hidden" or "locked"), so neither ownership nor the
+    archived flag costs an extra request.
     """
-    found: list[tuple[str, bool, str | None]] = []
+    found: list[tuple[str, bool, str | None, str | None]] = []
     buckets = api("GET", f"{url}/timeline/buckets?size=MONTH&personId={person_id}", key)
     if not isinstance(buckets, list):
         return found
@@ -177,10 +179,12 @@ def person_asset_ids(url: str, key: str, person_id: str) -> list[tuple[str, bool
         ids = page.get("id") or []
         is_image = page.get("isImage") or []
         owners = page.get("ownerId") or []
+        visibility = page.get("visibility") or []
         for index, asset_id in enumerate(ids):
             image = is_image[index] if index < len(is_image) else True
             owner = owners[index] if index < len(owners) else None
-            found.append((asset_id, bool(image), owner))
+            vis = visibility[index] if index < len(visibility) else None
+            found.append((asset_id, bool(image), owner, vis))
     return found
 
 
@@ -319,6 +323,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--include-archived",
+        action="store_true",
+        help="also consider archived assets (default: archived photos are skipped)",
+    )
+    parser.add_argument(
         "--exclude-person",
         action="append",
         default=[],
@@ -449,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
     asset_persons: dict[str, set[str]] = {}
     asset_is_image: dict[str, bool] = {}
     asset_owner: dict[str, str] = {}
+    asset_visibility: dict[str, str] = {}
     errors: list[str] = []
     done = 0
 
@@ -460,11 +470,13 @@ def main(argv: list[str] | None = None) -> int:
         except SystemExit as exc:  # raised by api() on HTTP failure
             errors.append(f"{person_id}: {exc}")
             triples = []
-        for asset_id, is_image, owner in triples:
+        for asset_id, is_image, owner, vis in triples:
             asset_persons.setdefault(asset_id, set()).add(person_id)
             asset_is_image[asset_id] = asset_is_image.get(asset_id, False) or is_image
             if owner:
                 asset_owner.setdefault(asset_id, owner)
+            if vis:
+                asset_visibility.setdefault(asset_id, vis)
         done += 1
         if not args.quiet and (done % 100 == 0 or done == len(scan_people)):
             log(False, f"  scanned {done}/{len(scan_people)} people")
@@ -486,6 +498,17 @@ def main(argv: list[str] | None = None) -> int:
 
     # -------------------------------------------------------------- classify
     candidates = {a for a, persons in asset_persons.items() if persons & unnamed_ids}
+
+    if not args.include_archived:
+        archived = {a for a in candidates if asset_visibility.get(a) == "archive"}
+        candidates -= archived
+        if archived:
+            print(
+                f"Archived: {len(archived)} asset(s) skipped -- archived photos stay out of "
+                "the album; add --include-archived to include them"
+            )
+    else:
+        print("Archived: included (--include-archived)")
 
     if me:
         unknown_owner = sum(1 for a in candidates if a not in asset_owner)
