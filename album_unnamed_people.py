@@ -204,7 +204,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "examples:\n"
             "  python3 album_unnamed_people.py --dry-run\n"
             "  python3 album_unnamed_people.py --album 'Без имени' --yes\n"
-            "  python3 album_unnamed_people.py --include-hidden --include-videos\n"
+            "  python3 album_unnamed_people.py --only-visible --include-videos\n"
         ),
     )
     parser.add_argument("--url", default=None, help="Immich base URL (default: $IMMICH_URL)")
@@ -216,9 +216,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"target album name, created if missing (default: {DEFAULT_ALBUM!r})",
     )
     parser.add_argument(
+        "--only-visible",
+        action="store_true",
+        help="use only people that are not hidden in the People page",
+    )
+    parser.add_argument(
         "--include-hidden",
         action="store_true",
-        help="also use people you hid in the People page (junk/false detections)",
+        help="no-op, kept for compatibility: hidden people are included by default",
     )
     parser.add_argument(
         "--include-videos",
@@ -283,14 +288,14 @@ def main(argv: list[str] | None = None) -> int:
     people = fetch_people(url, key)
     unnamed = [p for p in people if not (p.get("name") or "").strip()]
     hidden = [p for p in unnamed if p.get("isHidden")]
-    usable = unnamed if args.include_hidden else [p for p in unnamed if not p.get("isHidden")]
+    usable = [p for p in unnamed if not p.get("isHidden")] if args.only_visible else unnamed
 
     print(
         f"People visible to this key: {len(people)}  |  unnamed: {len(unnamed)} "
         f"(hidden: {len(hidden)})  |  used: {len(usable)}"
     )
-    if hidden and not args.include_hidden:
-        print(f"  {len(hidden)} hidden unnamed people skipped -- add --include-hidden to use them")
+    if hidden and args.only_visible:
+        print(f"  {len(hidden)} hidden unnamed people skipped -- drop --only-visible to use them")
 
     if args.limit is not None:
         usable = usable[: args.limit]

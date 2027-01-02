@@ -54,8 +54,8 @@ python3 album_unnamed_people.py
 # 3. Unattended
 python3 album_unnamed_people.py --yes
 
-# 4. Include people you hid in the People page, and videos
-python3 album_unnamed_people.py --include-hidden --include-videos
+# 4. Visible (non-hidden) people only, videos included
+python3 album_unnamed_people.py --only-visible --include-videos
 ```
 
 Flags and environment variables:
@@ -65,8 +65,9 @@ Flags and environment variables:
 | `--url URL`         | `IMMICH_URL`     | Immich base URL, e.g. `http://192.168.1.10:2283`          |
 | `--api-key «redacted-secret` | `IMMICH_API_KEY` | API key                                                   |
 | `--album NAME`      | —                | target album, created if missing (`unknown people`)       |
-| `--include-hidden`  | —                | also use people hidden in the People page (junk clusters) |
+| `--only-visible`    | —                | skip people hidden in the People page (junk clusters)     |
 | `--include-videos`  | —                | also add videos, not only photos                          |
+| `--include-hidden`  | —                | no-op, kept for compatibility — hidden people are included by default |
 | `--threads N`       | —                | parallel requests (default `8`)                           |
 | `--limit N`         | —                | use at most N unnamed people (trial run)                  |
 | `--top N`           | —                | list the N biggest unnamed clusters (default `15`)        |
@@ -78,26 +79,26 @@ Flags and environment variables:
 
 ```
 Immich API : https://photos.example.com/api
-People visible to this key: 618  |  unnamed: 481 (hidden: 427)  |  used: 54
-  427 hidden unnamed people skipped -- add --include-hidden to use them
-  scanned 54/54 unnamed people
-Assets found: 311  (photos: 310, videos: 1)  ->  selected: 310
+People visible to this key: 618  |  unnamed: 481 (hidden: 427)  |  used: 481
+  scanned 481/481 unnamed people
+Assets found: 1691  (photos: 1685, videos: 6)  ->  selected: 1685
   1 video(s) skipped -- add --include-videos to include them
 Biggest unnamed clusters (top 15):
       39 assets  e762f0f7
       24 assets  aa22d831
 Album: 'unknown people' (3c312a8e-15fc-4443-ad2f-0f61d24e36cc)
-Done: 310 added, 0 already in the album, 0 rejected. Album 'unknown people' now holds 310 asset(s).
+Done: 1685 added, 0 already in the album, 0 rejected. Album 'unknown people' now holds 1685 asset(s).
 ```
 
 #### Notes and caveats
 
 - **Idempotent.** Re-running only adds what is missing; assets already in the
   album come back as `duplicate` and are counted separately, not as errors.
-- **Hidden people are skipped by default.** Hiding a person in the People page
+- **Hidden people are included by default.** Hiding a person in the People page
   is how you mark a cluster as junk (background faces, animals, posters); on a
-  real library they can outnumber the visible unnamed ones 8:1. Use
-  `--include-hidden` if you want them anyway.
+  real library they outnumber the visible unnamed ones ~8:1 (476 vs 1 on a
+  12k-asset library), so the album mostly holds those. Add `--only-visible` to
+  restrict the run to people that are not hidden.
 - **The album only grows.** Naming a person does not remove their photos from
   the album on a later run — the script never deletes. Clean up by hand
   (open the album, select, *Remove from album* — the assets stay in the library).
