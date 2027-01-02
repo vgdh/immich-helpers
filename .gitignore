@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# instance-specific data
+excluded-people.txt
+
 # python
 __pycache__/
 *.py[cod]

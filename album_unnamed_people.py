@@ -192,6 +192,26 @@ def fetch_me(url: str, key: str) -> dict:
     return me
 
 
+def collect_exclusions(values: list[str], path: str | None) -> set[str]:
+    """Person ids to ignore, from --exclude-person (repeatable, comma-friendly)
+    and from --exclude-file (one per line, '#' comments)."""
+    ids: set[str] = set()
+    for value in values or []:
+        for part in value.replace(",", " ").split():
+            if part.strip():
+                ids.add(part.strip().lower())
+    if path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.split("#", 1)[0].strip()
+                    if line:
+                        ids.add(line.lower())
+        except OSError as exc:
+            raise SystemExit(f"error: cannot read --exclude-file {path}: {exc}")
+    return ids
+
+
 def find_or_create_album(url: str, key: str, name: str, create: bool) -> dict | None:
     """Album whose name matches `name` (case-insensitive), or None."""
     albums = api("GET", f"{url}/albums", key)
@@ -299,6 +319,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--exclude-person",
+        action="append",
+        default=[],
+        metavar="ID",
+        help=(
+            "ignore this person id when applying the rule; repeatable and accepts a "
+            "comma-separated list. Use it for clusters that must stay out of the album"
+        ),
+    )
+    parser.add_argument(
+        "--exclude-file",
+        default=None,
+        metavar="PATH",
+        help="file with person ids to exclude, one per line ('#' starts a comment)",
+    )
+    parser.add_argument(
         "--prune",
         action="store_true",
         help="also remove album assets that no longer match the rule",
@@ -392,6 +428,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit is not None:
         used_unnamed = used_unnamed[: args.limit]
 
+    excluded = collect_exclusions(args.exclude_person, args.exclude_file)
+    if excluded:
+        dropped = [p["id"] for p in used_unnamed if p["id"].lower() in excluded]
+        used_unnamed = [p for p in used_unnamed if p["id"].lower() not in excluded]
+        print(
+            f"Excluded {len(excluded)} person id(s) from the rule"
+            + (f" ({len(dropped)} of them unnamed)" if dropped else " (none of them unnamed)")
+        )
+
     if not used_unnamed:
         print("No unnamed people -- nothing to do.")
         return 0
@@ -400,6 +445,7 @@ def main(argv: list[str] | None = None) -> int:
     # One pass over every person, named ones included: asset -> set of person
     # ids. Cheaper and more exact than fetching /assets/{id} per candidate.
     people_by_id = {p["id"]: p for p in people if p.get("id")}
+    scan_people = [p for p in people if p["id"].lower() not in excluded]
     asset_persons: dict[str, set[str]] = {}
     asset_is_image: dict[str, bool] = {}
     asset_owner: dict[str, str] = {}
@@ -420,11 +466,11 @@ def main(argv: list[str] | None = None) -> int:
             if owner:
                 asset_owner.setdefault(asset_id, owner)
         done += 1
-        if not args.quiet and (done % 100 == 0 or done == len(people)):
-            log(False, f"  scanned {done}/{len(people)} people")
+        if not args.quiet and (done % 100 == 0 or done == len(scan_people)):
+            log(False, f"  scanned {done}/{len(scan_people)} people")
 
     with ThreadPoolExecutor(max_workers=args.threads) as pool:
-        list(pool.map(work, people))
+        list(pool.map(work, scan_people))
 
     if errors:
         print(f"warning: {len(errors)} person(s) could not be scanned, e.g. {errors[0][:200]}")

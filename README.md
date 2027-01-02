@@ -54,6 +54,23 @@ but in Immich asset metadata — tags, description, date, archive, rating — is
 account. `--all-owners` lifts the filter and considers every asset the key can
 read. The run prints how many foreign assets it skipped.
 
+#### Keeping a cluster out
+
+Some unnamed clusters are junk you never want in the album — a statue, a poster,
+a stranger on a TV screen. Name them if you can; if you would rather not create a
+person for it, exclude the id instead:
+
+```bash
+python3 album_unnamed_people.py --exclude-person 429da0f8-d899-4d8a-9566-6460b784120b --prune
+python3 album_unnamed_people.py --exclude-file excluded-people.txt --prune
+```
+
+An excluded person is dropped from the scan entirely, so their faces count
+neither as unnamed nor as named: a photo whose only face was theirs no longer
+matches the rule, and `--prune` takes it out of the album. Keep the ids in a file
+(gitignored — they are instance-specific) and pass `--exclude-file` so unattended
+runs honour them too.
+
 Required API key permissions:
 
 | Permission           | Why                                    |
@@ -103,6 +120,8 @@ Flags and environment variables:
 | `--require-named`   | —                | drop the "no named person" branch                          |
 | `--all`             | —                | ignore the rule: every asset with any unnamed person       |
 | `--all-owners`      | —                | also consider assets owned by other users (default: own assets only) |
+| `--exclude-person ID` | —              | ignore this person id in the rule; repeatable, comma-separated list ok |
+| `--exclude-file PATH` | —              | file of person ids to ignore, one per line (`#` comments)   |
 | `--prune`           | —                | remove album assets that no longer match the rule          |
 | `--only-visible`    | —                | skip people hidden in the People page (junk clusters)     |
 | `--include-videos`  | —                | also add videos, not only photos                          |
@@ -136,6 +155,11 @@ Done: 606 added, 0 already there, 0 rejected, 0 removed. Album 'unknown people' 
 
 #### Notes and caveats
 
+- **Manual removals do not stick by themselves.** The script has no memory of
+  what you deleted by hand: the next run adds every matching asset that is not in
+  the album, so photos you removed one by one come back. To keep a whole cluster
+  out, use `--exclude-person` / `--exclude-file`; to remove stale entries, run
+  with `--prune`.
 - **Idempotent.** Re-running only adds what is missing; assets already in the
   album come back as `duplicate` and are counted separately, not as errors.
 - **Own assets only, by default.** A foreign asset can be added to your album
