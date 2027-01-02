@@ -16,29 +16,46 @@ reverse-proxied domain.
 
 ### `album_unnamed_people.py`
 
-Collects every asset that contains an **unnamed person** into one album
-(default name: `unknown people`), so the faces can be reviewed and named in one
-place instead of hunting them in the People page.
+Keeps one album (default name: `unknown people`) in sync with the assets whose
+faces are **all, or mostly, unnamed**, so the clusters can be reviewed and named
+in one place instead of hunting them in the People page.
 
 Immich's face recognition creates a person record for every face cluster it
 cannot match; until you type a name into it, it stays an empty tile. This script
-lists those people (`GET /api/people`), collects the assets each of them appears
-on (timeline buckets per person — exact, unlike `/search/metadata` totals), and
-appends them to the album. **Nothing is modified on the assets, faces or
+lists every person (`GET /api/people?withHidden=true`), collects the assets each
+of them appears on (timeline buckets per person — exact, unlike
+`/search/metadata` totals), and builds an asset → people map. It then applies the
+selection rule and syncs the album. **Nothing is modified on the assets, faces or
 people** — only album membership.
+
+#### Selection rule
+
+An asset is selected when **either** condition holds:
+
+- it has at least `--min-unnamed` unnamed people (default `6`, i.e. *more than 5*), **or**
+- it has **no named person at all**.
+
+So a photo of a named friend with one stray unnamed face in the background stays
+out of the album, while a group photo of strangers, or a photo with nothing but
+unnamed faces, goes in. Two flags change that:
+
+- `--require-named` — drop the second branch; only `--min-unnamed` applies.
+- `--all` — ignore the rule entirely and take every asset with any unnamed
+  person (the behaviour of older versions).
 
 Required API key permissions:
 
-| Permission          | Why                                    |
-| ------------------- | -------------------------------------- |
-| `person.read`       | list people and find the unnamed ones  |
-| `album.read`        | find an existing album by name         |
-| `album.create`      | create the album on the first run      |
-| `albumAsset.create` | add assets to it                       |
-| `asset.read`        | read timeline buckets                  |
+| Permission           | Why                                    |
+| -------------------- | -------------------------------------- |
+| `person.read`        | list people and find the unnamed ones  |
+| `album.read`         | find an existing album by name         |
+| `album.create`       | create the album on the first run      |
+| `albumAsset.create`  | add assets to it                       |
+| `albumAsset.delete`  | remove assets with `--prune`           |
+| `asset.read`         | read timeline buckets                  |
 
 Without `albumAsset.create` the run stops at the first `PUT` with
-`403 Missing required permission`.
+`403 Missing required permission`; `--prune` needs `albumAsset.delete`.
 
 #### Usage
 
@@ -48,13 +65,16 @@ export IMMICH_URL=https://photos.example.com
 export IMMICH_API_KEY=xxxxxxxxxxxxxxxx
 python3 album_unnamed_people.py --dry-run
 
-# 2. Create/append the album (asks for confirmation)
+# 2. Create/sync the album (asks for confirmation)
 python3 album_unnamed_people.py
 
-# 3. Unattended
-python3 album_unnamed_people.py --yes
+# 3. Unattended, and drop assets that stopped matching the rule
+python3 album_unnamed_people.py --prune --yes
 
-# 4. Visible (non-hidden) people only, videos included
+# 4. Stricter: at least 10 unnamed people, or no named person at all
+python3 album_unnamed_people.py --min-unnamed 10 --prune --yes
+
+# 5. Only non-hidden people, videos included
 python3 album_unnamed_people.py --only-visible --include-videos
 ```
 
@@ -63,14 +83,18 @@ Flags and environment variables:
 | Flag                | Env var          | Meaning                                                   |
 | ------------------- | ---------------- | --------------------------------------------------------- |
 | `--url URL`         | `IMMICH_URL`     | Immich base URL, e.g. `http://192.168.1.10:2283`          |
-| `--api-key «redacted-secret` | `IMMICH_API_KEY` | API key                                                   |
+| `--api-key «redacted-secret» | `IMMICH_API_KEY` | API key                                                   |
 | `--album NAME`      | —                | target album, created if missing (`unknown people`)       |
+| `--min-unnamed N`   | —                | keep assets with at least N unnamed people (default `6`; `0` disables this branch) |
+| `--require-named`   | —                | drop the "no named person" branch                          |
+| `--all`             | —                | ignore the rule: every asset with any unnamed person       |
+| `--prune`           | —                | remove album assets that no longer match the rule          |
 | `--only-visible`    | —                | skip people hidden in the People page (junk clusters)     |
 | `--include-videos`  | —                | also add videos, not only photos                          |
 | `--include-hidden`  | —                | no-op, kept for compatibility — hidden people are included by default |
 | `--threads N`       | —                | parallel requests (default `8`)                           |
-| `--limit N`         | —                | use at most N unnamed people (trial run)                  |
-| `--top N`           | —                | list the N biggest unnamed clusters (default `15`)        |
+| `--limit N`         | —                | use at most N unnamed people (trial run; refused with `--prune`) |
+| `--top N`           | —                | list the N biggest unnamed clusters in the selection (default `15`) |
 | `--dry-run`         | —                | report only, write nothing                                |
 | `--yes` / `-y`      | —                | skip the confirmation prompt                              |
 | `--quiet` / `-q`    | —                | summary lines only                                        |
@@ -79,29 +103,38 @@ Flags and environment variables:
 
 ```
 Immich API : https://photos.example.com/api
-People visible to this key: 618  |  unnamed: 481 (hidden: 427)  |  used: 481
-  scanned 481/481 unnamed people
-Assets found: 1691  (photos: 1685, videos: 6)  ->  selected: 1685
-  1 video(s) skipped -- add --include-videos to include them
-Biggest unnamed clusters (top 15):
-      39 assets  e762f0f7
-      24 assets  aa22d831
+People visible to this key: 617  |  unnamed: 477 (hidden: 476)  |  used: 477
+  scanned 617/617 people
+Rule: unnamed >= 6 OR no named person on the photo
+Assets with an unnamed person: 1667  ->  selected: 840
+  kept by rule: 111 with 6+ unnamed, 733 with no named person
+  4 video(s) skipped -- add --include-videos to include them
+Biggest unnamed clusters in the selection (top 15):
+      45 assets  aac15f59 (hidden)
+      39 assets  efe72b6d (hidden)
 Album: 'unknown people' (3c312a8e-15fc-4443-ad2f-0f61d24e36cc)
-Done: 1685 added, 0 already in the album, 0 rejected. Album 'unknown people' now holds 1685 asset(s).
+Album now holds 0 asset(s); 0 of them no longer match
+To add: 840, to remove: 0
+Done: 840 added, 0 already there, 0 rejected, 0 removed. Album 'unknown people' now holds 840 asset(s).
 ```
 
 #### Notes and caveats
 
 - **Idempotent.** Re-running only adds what is missing; assets already in the
   album come back as `duplicate` and are counted separately, not as errors.
+- **`--prune` keeps the album honest.** Naming a person (or hiding a cluster)
+  changes what the rule selects, but Immich does not remove anything by itself.
+  `--prune` deletes the stale album entries (`DELETE /api/albums/{id}/assets`);
+  without it the album only grows.
+- **`--prune` cannot be combined with `--limit`** — a partial scan would remove
+  assets a full run would keep.
 - **Hidden people are included by default.** Hiding a person in the People page
   is how you mark a cluster as junk (background faces, animals, posters); on a
   real library they outnumber the visible unnamed ones ~8:1 (476 vs 1 on a
-  12k-asset library), so the album mostly holds those. Add `--only-visible` to
-  restrict the run to people that are not hidden.
-- **The album only grows.** Naming a person does not remove their photos from
-  the album on a later run — the script never deletes. Clean up by hand
-  (open the album, select, *Remove from album* — the assets stay in the library).
+  12k-asset library). Add `--only-visible` to restrict the run to people that
+  are not hidden.
+- **Named means non-empty name**, hidden or not: a named person on the photo
+  counts against the "no named person" branch even if that person is hidden.
 - **Assets owned by another user are rejected** (`no_permission`) unless they
   reach this account through partner sharing or an album shared with it — Immich
   requires `AssetShare` on every asset added to an album. The script reports

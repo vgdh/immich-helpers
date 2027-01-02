@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
-"""Collect every photo that contains an unnamed person into one Immich album.
+"""Keep an Immich album of photos whose faces are all (or mostly) unnamed.
 
-Immich's face recognition creates a "person" record for each face cluster it
+Immich's face recognition creates a "person" record for every face cluster it
 cannot match. Until you type a name into it, that person has no name -- the
-People page shows it as an empty tile with "Add a name". This script finds all
-such people, gathers every asset they appear on, and puts those assets into a
-single album (default: "unknown people") so they can be reviewed and named in
-one place.
+People page shows an empty tile with "Add a name". This script finds those
+people, decides which assets are worth reviewing, and keeps one album in sync
+with that decision.
+
+Selection rule (default): an asset is kept when
+
+    it has at least --min-unnamed unnamed people (default 6, i.e. "more than 5")
+    OR it has no named person at all.
+
+So a photo of a named friend with one stray unnamed face in the background is
+*not* selected, while a group photo full of strangers is.
 
 Generic by design:
   * no hardcoded instance URL or API key -- read from CLI flags or env vars
   * zero third-party dependencies (Python 3.8+ standard library only)
-  * dry-run, and nothing is written until the album add is confirmed
-  * idempotent: re-running only adds what is missing ("duplicate" replies are
-    counted, not treated as errors)
+  * dry-run, and nothing is written until the album sync is confirmed
+  * idempotent: re-running only adds what is missing and (with --prune) removes
+    what no longer matches the rule
 
 Usage:
     export IMMICH_URL=https://photos.example.com
     export IMMICH_API_KEY=xxxxxxxx
     python3 album_unnamed_people.py --dry-run
-    python3 album_unnamed_people.py --yes
+    python3 album_unnamed_people.py --prune --yes
 
 Docs: see README.md
 """
@@ -36,9 +43,10 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-CHUNK_SIZE = 500  # asset ids per PUT /albums/{id}/assets request
+CHUNK_SIZE = 500  # asset ids per album request
 TIMEOUT = 120
 DEFAULT_ALBUM = "unknown people"
+DEFAULT_MIN_UNNAMED = 6  # "more than 5 unnamed people on the photo"
 
 ENV_URL_VARS = ("IMMICH_URL", "IMMICH_BASE_URL")
 ENV_KEY_VARS = ("IMMICH_API_KEY", "IMMICH_KEY")
@@ -88,8 +96,8 @@ def api(method: str, url: str, key: str, body: dict | None = None) -> object:
             hint = (
                 "\nhint: the API key is rejected or lacks a required permission. "
                 "This script needs: person.read, album.read, album.create, "
-                "albumAsset.create, asset.read. Create such a key in Immich -> "
-                "Account Settings -> API Keys."
+                "albumAsset.create, albumAsset.delete, asset.read. Create such a "
+                "key in Immich -> Account Settings -> API Keys."
             )
         elif exc.code == 404:
             hint = (
@@ -149,8 +157,7 @@ def person_asset_ids(url: str, key: str, person_id: str) -> list[tuple[str, bool
     unreliable for person-only filters, buckets are exact.
     """
     found: list[tuple[str, bool]] = []
-    size = "MONTH"
-    buckets = api("GET", f"{url}/timeline/buckets?size={size}&personId={person_id}", key)
+    buckets = api("GET", f"{url}/timeline/buckets?size=MONTH&personId={person_id}", key)
     if not isinstance(buckets, list):
         return found
     for bucket in buckets:
@@ -158,7 +165,7 @@ def person_asset_ids(url: str, key: str, person_id: str) -> list[tuple[str, bool
         if not time_bucket:
             continue
         query = urllib.parse.urlencode(
-            {"timeBucket": time_bucket, "size": size, "personId": person_id}
+            {"timeBucket": time_bucket, "size": "MONTH", "personId": person_id}
         )
         page = api("GET", f"{url}/timeline/bucket?{query}", key)
         if not isinstance(page, dict):
@@ -186,25 +193,59 @@ def find_or_create_album(url: str, key: str, name: str, create: bool) -> dict | 
     return created
 
 
+def album_asset_ids(url: str, key: str, album_id: str) -> list[str]:
+    """Every asset currently in the album.
+
+    `/api/albums/{id}` returns `assets: []` on recent versions, so the album is
+    read through search with an album-confined filter -- the one scope where
+    search substitutes the album access check for ownership.
+    """
+    ids: list[str] = []
+    cursor = None
+    while True:
+        body: dict = {"size": 1000, "filter": {"albumIds": {"any": [album_id]}}}
+        if cursor:
+            body["cursor"] = cursor
+        response = api("POST", f"{url}/search/metadata", key, body)
+        if not isinstance(response, dict):
+            break
+        assets = response.get("assets")
+        if isinstance(assets, dict):  # v3 shape: {total, count, items, facets}
+            ids.extend(item["id"] for item in assets.get("items") or [] if item.get("id"))
+        elif isinstance(assets, list):  # older shape: plain list
+            ids.extend(item["id"] for item in assets if item.get("id"))
+        cursor = response.get("nextCursor")
+        if not cursor:
+            break
+    return ids
+
+
 # --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Put every asset that contains an unnamed person into one Immich album."
+            "Keep an Immich album of photos whose faces are all (or mostly) unnamed."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
+            "selection rule: keep an asset when it has at least --min-unnamed unnamed\n"
+            "people, OR no named person at all (the second branch is dropped by\n"
+            "--require-named). --all keeps the old behaviour: every asset with any\n"
+            "unnamed person.\n"
+            "\n"
             "environment variables:\n"
             "  IMMICH_URL       base URL of the Immich server (required unless --url)\n"
             "  IMMICH_API_KEY   API key (required unless --api-key); needs person.read,\n"
-            "                   album.read, album.create, albumAsset.create, asset.read\n"
+            "                   album.read, album.create, albumAsset.create,\n"
+            "                   albumAsset.delete, asset.read\n"
             "\n"
             "examples:\n"
             "  python3 album_unnamed_people.py --dry-run\n"
-            "  python3 album_unnamed_people.py --album 'Без имени' --yes\n"
-            "  python3 album_unnamed_people.py --only-visible --include-videos\n"
+            "  python3 album_unnamed_people.py --prune --yes\n"
+            "  python3 album_unnamed_people.py --min-unnamed 3 --only-visible --prune\n"
+            "  python3 album_unnamed_people.py --all --include-videos\n"
         ),
     )
     parser.add_argument("--url", default=None, help="Immich base URL (default: $IMMICH_URL)")
@@ -214,6 +255,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_ALBUM,
         metavar="NAME",
         help=f"target album name, created if missing (default: {DEFAULT_ALBUM!r})",
+    )
+    parser.add_argument(
+        "--min-unnamed",
+        type=int,
+        default=DEFAULT_MIN_UNNAMED,
+        metavar="N",
+        help=(
+            "keep an asset when it has at least N unnamed people "
+            f"(default {DEFAULT_MIN_UNNAMED}, i.e. 'more than 5'; 0 disables this branch)"
+        ),
+    )
+    parser.add_argument(
+        "--require-named",
+        action="store_true",
+        help="drop the 'no named person at all' branch: only the --min-unnamed rule applies",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="ignore the rule: keep every asset that has any unnamed person",
+    )
+    parser.add_argument(
+        "--prune",
+        action="store_true",
+        help="also remove album assets that no longer match the rule",
     )
     parser.add_argument(
         "--only-visible",
@@ -226,9 +292,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="no-op, kept for compatibility: hidden people are included by default",
     )
     parser.add_argument(
-        "--include-videos",
-        action="store_true",
-        help="also add videos, not only photos",
+        "--include-videos", action="store_true", help="also add videos, not only photos"
     )
     parser.add_argument(
         "--threads", type=int, default=8, metavar="N", help="parallel requests (default: 8)"
@@ -238,7 +302,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=None,
         metavar="N",
-        help="use at most N unnamed people (handy for a trial run)",
+        help="use at most N unnamed people (trial run; cannot be combined with --prune)",
     )
     parser.add_argument(
         "--top",
@@ -248,9 +312,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="how many unnamed people to list, biggest first (default: 15)",
     )
     parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="report what would be added; write nothing",
+        "--dry-run", action="store_true", help="report what would change; write nothing"
     )
     parser.add_argument(
         "--yes", "-y", action="store_true", help="skip the interactive confirmation prompt"
@@ -281,6 +343,13 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("error: --limit must be >= 1")
     if args.threads < 1:
         raise SystemExit("error: --threads must be >= 1")
+    if args.min_unnamed < 0:
+        raise SystemExit("error: --min-unnamed must be >= 0")
+    if args.prune and args.limit is not None:
+        raise SystemExit(
+            "error: --prune cannot be combined with --limit\n"
+            "a partial scan would remove assets that a full run would keep."
+        )
 
     if not args.quiet:
         print(f"Immich API : {url}")
@@ -288,94 +357,148 @@ def main(argv: list[str] | None = None) -> int:
     people = fetch_people(url, key)
     unnamed = [p for p in people if not (p.get("name") or "").strip()]
     hidden = [p for p in unnamed if p.get("isHidden")]
-    usable = [p for p in unnamed if not p.get("isHidden")] if args.only_visible else unnamed
+    used_unnamed = [p for p in unnamed if not p.get("isHidden")] if args.only_visible else unnamed
 
     print(
         f"People visible to this key: {len(people)}  |  unnamed: {len(unnamed)} "
-        f"(hidden: {len(hidden)})  |  used: {len(usable)}"
+        f"(hidden: {len(hidden)})  |  used: {len(used_unnamed)}"
     )
     if hidden and args.only_visible:
         print(f"  {len(hidden)} hidden unnamed people skipped -- drop --only-visible to use them")
-
     if args.limit is not None:
-        usable = usable[: args.limit]
+        used_unnamed = used_unnamed[: args.limit]
 
-    if not usable:
+    if not used_unnamed:
         print("No unnamed people -- nothing to do.")
         return 0
 
-    # ------------------------------------------------------------------ scan
-    results: dict[str, list[tuple[str, bool]]] = {}
+    # --------------------------------------------------------------- collect
+    # One pass over every person, named ones included: asset -> set of person
+    # ids. Cheaper and more exact than fetching /assets/{id} per candidate.
+    people_by_id = {p["id"]: p for p in people if p.get("id")}
+    asset_persons: dict[str, set[str]] = {}
+    asset_is_image: dict[str, bool] = {}
     errors: list[str] = []
     done = 0
 
     def work(person: dict) -> None:
         nonlocal done
-        person_id = person.get("id")
+        person_id = person["id"]
         try:
-            results[person_id] = person_asset_ids(url, key, person_id)
+            pairs = person_asset_ids(url, key, person_id)
         except SystemExit as exc:  # raised by api() on HTTP failure
             errors.append(f"{person_id}: {exc}")
+            pairs = []
+        for asset_id, is_image in pairs:
+            asset_persons.setdefault(asset_id, set()).add(person_id)
+            asset_is_image[asset_id] = asset_is_image.get(asset_id, False) or is_image
         done += 1
-        if not args.quiet and (done % 25 == 0 or done == len(usable)):
-            log(False, f"  scanned {done}/{len(usable)} unnamed people")
+        if not args.quiet and (done % 100 == 0 or done == len(people)):
+            log(False, f"  scanned {done}/{len(people)} people")
 
     with ThreadPoolExecutor(max_workers=args.threads) as pool:
-        list(pool.map(work, usable))
+        list(pool.map(work, people))
 
     if errors:
         print(f"warning: {len(errors)} person(s) could not be scanned, e.g. {errors[0][:200]}")
 
-    per_person: list[tuple[str, int]] = []
-    assets: dict[str, bool] = {}  # asset_id -> is_image
-    for person_id, pairs in results.items():
-        per_person.append((person_id, len({a for a, _ in pairs})))
-        for asset_id, is_image in pairs:
-            assets[asset_id] = assets.get(asset_id, False) or is_image
+    unnamed_ids = {p["id"] for p in used_unnamed}
 
-    photos = [a for a, is_image in assets.items() if is_image]
-    videos = [a for a, is_image in assets.items() if not is_image]
-    selected = list(assets) if args.include_videos else photos
+    def named_count_of(persons: set[str]) -> int:
+        return sum(
+            1
+            for pid in persons
+            if pid not in unnamed_ids and (people_by_id.get(pid, {}).get("name") or "").strip()
+        )
 
-    print(
-        f"Assets found: {len(assets)}  (photos: {len(photos)}, videos: {len(videos)})"
-        f"  ->  selected: {len(selected)}"
+    # -------------------------------------------------------------- classify
+    candidates = {a for a, persons in asset_persons.items() if persons & unnamed_ids}
+    selected: set[str] = set()
+    many_unnamed = no_named = 0
+    for asset_id in candidates:
+        if args.all:
+            selected.add(asset_id)
+            continue
+        persons = asset_persons.get(asset_id, set())
+        if args.min_unnamed and len(persons & unnamed_ids) >= args.min_unnamed:
+            selected.add(asset_id)
+            many_unnamed += 1
+        elif not args.require_named and named_count_of(persons) == 0:
+            selected.add(asset_id)
+            no_named += 1
+
+    videos = [a for a in selected if not asset_is_image.get(a, True)]
+    if not args.include_videos:
+        selected = {a for a in selected if asset_is_image.get(a, True)}
+
+    rule = (
+        "every asset with any unnamed person"
+        if args.all
+        else (
+            f"unnamed >= {args.min_unnamed}"
+            + ("" if args.require_named else " OR no named person on the photo")
+        )
     )
+    print(f"Rule: {rule}")
+    print(f"Assets with an unnamed person: {len(candidates)}  ->  selected: {len(selected)}")
+    if not args.all:
+        print(f"  kept by rule: {many_unnamed} with {args.min_unnamed}+ unnamed, {no_named} with no named person")
     if videos and not args.include_videos:
         print(f"  {len(videos)} video(s) skipped -- add --include-videos to include them")
 
-    names = {p["id"]: p for p in people}
-    per_person.sort(key=lambda item: item[1], reverse=True)
     if not args.quiet and args.top:
-        print(f"Biggest unnamed clusters (top {min(args.top, len(per_person))}):")
-        for person_id, count in per_person[: args.top]:
-            person = names.get(person_id, {})
-            marker = " (hidden)" if person.get("isHidden") else ""
-            print(f"  {count:>6} assets  {person_id[:8]}{marker}")
+        ranked = []
+        for person_id in unnamed_ids:
+            count = sum(1 for a in selected if person_id in asset_persons.get(a, ()))
+            if count:
+                ranked.append((person_id, count))
+        ranked.sort(key=lambda item: item[1], reverse=True)
+        if ranked:
+            print(f"Biggest unnamed clusters in the selection (top {min(args.top, len(ranked))}):")
+            for person_id, count in ranked[: args.top]:
+                marker = " (hidden)" if people_by_id.get(person_id, {}).get("isHidden") else ""
+                print(f"  {count:>6} assets  {person_id[:8]}{marker}")
 
-    if not selected:
-        print("Nothing to add.")
-        return 0
-
+    # ----------------------------------------------------------------- album
     album = find_or_create_album(url, key, args.album, create=not args.dry_run)
     if album:
         print(f"Album: {album.get('albumName')!r} ({album.get('id')})")
     else:
         print(f"Album: {args.album!r} does not exist yet (would be created)")
 
+    in_album: list[str] = []
+    stale: list[str] = []
+    if album and album.get("id"):
+        in_album = album_asset_ids(url, key, album["id"])
+        stale = [a for a in in_album if a not in selected]
+        print(f"Album now holds {len(in_album)} asset(s); {len(stale)} of them no longer match")
+
+    in_album_set = set(in_album)
+    to_add = [a for a in sorted(selected) if a not in in_album_set]
+    print(f"To add: {len(to_add)}" + (f", to remove: {len(stale)}" if args.prune else ""))
+
+    if not to_add and not (args.prune and stale):
+        print("Nothing to change.")
+        return 0
+
     if args.dry_run:
         print(
-            "Dry run: nothing was written. Re-run without --dry-run to create/append the album."
+            "Dry run: nothing was written."
+            if args.prune
+            else "Dry run: nothing was written (pass --prune to also remove stale assets)."
         )
         return 0
 
     if not args.yes:
+        action = f"add {len(to_add)}"
+        if args.prune:
+            action += f" and remove {len(stale)}"
         print(
-            f"\nThis adds {len(selected)} asset(s) to the album {args.album!r}. "
+            f"\nThis will {action} asset(s) in the album {args.album!r}. "
             "No asset, face or person data is modified -- album membership only."
         )
         try:
-            answer = input(f"Type 'yes' to add {len(selected)} asset(s): ").strip().lower()
+            answer = input("Type 'yes' to continue: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print("\naborted.")
             return 130
@@ -386,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
     album_id = album["id"]
     added = duplicate = failed = 0
     failures: list[tuple[str, str]] = []
-    for batch in chunks(selected, CHUNK_SIZE):
+    for batch in chunks(to_add, CHUNK_SIZE):
         response = api("PUT", f"{url}/albums/{album_id}/assets", key, {"ids": batch})
         if not isinstance(response, list):
             raise SystemExit(f"error: unexpected response from album add: {response!r:.300}")
@@ -399,13 +522,29 @@ def main(argv: list[str] | None = None) -> int:
                 failed += 1
                 failures.append((item.get("id", "?"), str(item.get("error"))))
         if not args.quiet:
-            print(f"  processed {added + duplicate + failed}/{len(selected)}")
+            print(f"  added {added + duplicate + failed}/{len(to_add)}")
+
+    removed = remove_failed = 0
+    if args.prune and stale:
+        for batch in chunks(stale, CHUNK_SIZE):
+            response = api("DELETE", f"{url}/albums/{album_id}/assets", key, {"ids": batch})
+            if not isinstance(response, list):
+                raise SystemExit(f"error: unexpected response from album remove: {response!r:.300}")
+            for item in response:
+                if item.get("success"):
+                    removed += 1
+                else:
+                    remove_failed += 1
+            if not args.quiet:
+                print(f"  removed {removed + remove_failed}/{len(stale)}")
 
     final = find_or_create_album(url, key, args.album, create=False) or {}
-    print(
-        f"Done: {added} added, {duplicate} already in the album, {failed} rejected. "
-        f"Album {args.album!r} now holds {final.get('assetCount', '?')} asset(s)."
-    )
+    summary = f"Done: {added} added, {duplicate} already there, {failed} rejected"
+    if args.prune:
+        summary += f", {removed} removed"
+        if remove_failed:
+            summary += f", {remove_failed} removal(s) failed"
+    print(f"{summary}. Album {args.album!r} now holds {final.get('assetCount', '?')} asset(s).")
     if failures:
         print("Rejected assets (first 5):")
         for asset_id, error in failures[:5]:
