@@ -14,6 +14,101 @@ reverse-proxied domain.
 
 ## Scripts
 
+### `album_unnamed_people.py`
+
+Collects every asset that contains an **unnamed person** into one album
+(default name: `unknown people`), so the faces can be reviewed and named in one
+place instead of hunting them in the People page.
+
+Immich's face recognition creates a person record for every face cluster it
+cannot match; until you type a name into it, it stays an empty tile. This script
+lists those people (`GET /api/people`), collects the assets each of them appears
+on (timeline buckets per person — exact, unlike `/search/metadata` totals), and
+appends them to the album. **Nothing is modified on the assets, faces or
+people** — only album membership.
+
+Required API key permissions:
+
+| Permission          | Why                                    |
+| ------------------- | -------------------------------------- |
+| `person.read`       | list people and find the unnamed ones  |
+| `album.read`        | find an existing album by name         |
+| `album.create`      | create the album on the first run      |
+| `albumAsset.create` | add assets to it                       |
+| `asset.read`        | read timeline buckets                  |
+
+Without `albumAsset.create` the run stops at the first `PUT` with
+`403 Missing required permission`.
+
+#### Usage
+
+```bash
+# 1. See what it finds — writes nothing
+export IMMICH_URL=https://photos.example.com
+export IMMICH_API_KEY=xxxxxxxxxxxxxxxx
+python3 album_unnamed_people.py --dry-run
+
+# 2. Create/append the album (asks for confirmation)
+python3 album_unnamed_people.py
+
+# 3. Unattended
+python3 album_unnamed_people.py --yes
+
+# 4. Include people you hid in the People page, and videos
+python3 album_unnamed_people.py --include-hidden --include-videos
+```
+
+Flags and environment variables:
+
+| Flag                | Env var          | Meaning                                                   |
+| ------------------- | ---------------- | --------------------------------------------------------- |
+| `--url URL`         | `IMMICH_URL`     | Immich base URL, e.g. `http://192.168.1.10:2283`          |
+| `--api-key «redacted-secret` | `IMMICH_API_KEY` | API key                                                   |
+| `--album NAME`      | —                | target album, created if missing (`unknown people`)       |
+| `--include-hidden`  | —                | also use people hidden in the People page (junk clusters) |
+| `--include-videos`  | —                | also add videos, not only photos                          |
+| `--threads N`       | —                | parallel requests (default `8`)                           |
+| `--limit N`         | —                | use at most N unnamed people (trial run)                  |
+| `--top N`           | —                | list the N biggest unnamed clusters (default `15`)        |
+| `--dry-run`         | —                | report only, write nothing                                |
+| `--yes` / `-y`      | —                | skip the confirmation prompt                              |
+| `--quiet` / `-q`    | —                | summary lines only                                        |
+
+#### Example output
+
+```
+Immich API : https://photos.example.com/api
+People visible to this key: 618  |  unnamed: 481 (hidden: 427)  |  used: 54
+  427 hidden unnamed people skipped -- add --include-hidden to use them
+  scanned 54/54 unnamed people
+Assets found: 311  (photos: 310, videos: 1)  ->  selected: 310
+  1 video(s) skipped -- add --include-videos to include them
+Biggest unnamed clusters (top 15):
+      39 assets  e762f0f7
+      24 assets  aa22d831
+Album: 'unknown people' (3c312a8e-15fc-4443-ad2f-0f61d24e36cc)
+Done: 310 added, 0 already in the album, 0 rejected. Album 'unknown people' now holds 310 asset(s).
+```
+
+#### Notes and caveats
+
+- **Idempotent.** Re-running only adds what is missing; assets already in the
+  album come back as `duplicate` and are counted separately, not as errors.
+- **Hidden people are skipped by default.** Hiding a person in the People page
+  is how you mark a cluster as junk (background faces, animals, posters); on a
+  real library they can outnumber the visible unnamed ones 8:1. Use
+  `--include-hidden` if you want them anyway.
+- **The album only grows.** Naming a person does not remove their photos from
+  the album on a later run — the script never deletes. Clean up by hand
+  (open the album, select, *Remove from album* — the assets stay in the library).
+- **Assets owned by another user are rejected** (`no_permission`) unless they
+  reach this account through partner sharing or an album shared with it — Immich
+  requires `AssetShare` on every asset added to an album. The script reports
+  those instead of failing the whole run.
+- Face clusters only exist for assets where facial recognition has run; assets
+  with recognition disabled never appear here.
+- Exit codes: `0` success, `1` aborted by the user, `130` interrupted.
+
 ### `unstack_all_photos.py`
 
 Deletes (unstacks) **every** stack in the library.
